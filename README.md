@@ -1,4 +1,4 @@
-# Chain_of_Unit_Physics
+# Chain of Unit Physics
 
 **Chain of Unit-Physics: A Primitive-Centric Approach to Scientific Code Synthesis**
 
