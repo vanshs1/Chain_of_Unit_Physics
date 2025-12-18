@@ -1,0 +1,297 @@
+Nice — I wrote a self-contained Python ignition-delay calculator that (1) uses Cantera only for thermochemical & kinetics properties (no Reactor objects), (2) integrates the homogeneous zero-D ODEs with both explicit Euler and RK4 options, and (3) reports common ignition delay metrics (time of maximum dT/dt and time to a fixed temperature rise).
+Copy & paste the code below into a file (for example ignition_calculator.py). It assumes you have Cantera installed (import cantera as ct). I did not call any Cantera reactor classes — I only use ct.Solution and thermodynamic / rate property calls.
+"""
+Ignition-delay calculator using Cantera for thermochemistry only.
+Integrators provided: explicit Euler and RK4 (4th-order Runge-Kutta).
+No Cantera Reactor objects are used; only ct.Solution and property calls.
+
+Example use (H2 stoichiometric in air):
+    python ignition_calculator.py
+
+Author: ChatGPT
+"""
+
+import numpy as np
+import cantera as ct
+
+
+def make_gas(mech='gri30.yaml'):
+    """Create a Cantera Solution object from mechanism file."""
+    gas = ct.Solution(mech)
+    return gas
+
+
+def initial_gas_state(gas, T, P, composition):
+    """
+    Set gas state (T [K], P [Pa], composition: Cantera species string or dict).
+    Returns initial density (kg/m^3), mass fractions (array), and species order.
+    """
+    gas.TPX = T, P, composition  # set state using mole fractions if composition is mole-based
+    Y0 = gas.Y  # mass fractions
+    rho0 = gas.density
+    species_names = gas.species_names
+    return rho0, Y0.copy(), species_names
+
+
+def derivatives(gas, T, s_massdens, P):
+    """
+    Compute derivatives for a homogeneous closed box (no mass flow).
+    State variables:
+      - T: temperature (K)
+      - s_massdens: species mass densities (kg/m^3), length = n_species
+    Returns:
+      - dTdt: scalar
+      - dsdt: array of shape (n_species,), ds_i/dt = mass production rate (kg/m^3/s)
+    Approach:
+      - Convert s_massdens -> mass fractions Y = s / rho, rho = sum(s)
+      - Set gas state to T, P, Y to obtain kinetics & properties
+      - Compute molar net production rates (kmol/m^3/s) via gas.net_production_rates
+      - Convert to mass production rates mdot_i [kg/m^3/s] by mdot_i = W_i * omega_dot_i
+      - Energy equation (constant-volume internal energy form):
+            rho * cv_mix * dT/dt = - sum_i (u_i * mdot_i)
+        where u_i is specific internal energy of species (J/kg), cv_mix = gas.cv_mass (J/kg/K)
+      - dsdt = mdot (kg/m^3/s)
+    """
+    # total mass density
+    rho = s_massdens.sum()
+    if rho <= 0:
+        raise ValueError("Non-positive total mass density in derivatives()")
+
+    # mass fractions
+    Y = s_massdens / rho
+
+    # update gas state so Cantera returns consistent properties
+    gas.TPY = T, P, Y  # T [K], P [Pa], mass fractions Y
+
+    # molar net production rates [kmol/m^3/s], shape (n_species,)
+    omega_dot = gas.net_production_rates  # kmol / m^3 / s
+
+    # molecular weights [kg/kmol]
+    W = gas.molecular_weights  # kg / kmol
+
+    # mass production rates [kg/m^3/s]
+    mdot = W * omega_dot  # elementwise, kg/m^3/s
+
+    # specific internal energies of species [J/kg]
+    u_species = gas.int_energies_mass  # J/kg
+
+    # mixture constant-volume specific heat [J/kg/K]
+    cv_mix = gas.cv_mass
+
+    # dT/dt from internal energy balance (closed homogeneous system)
+    # rho * cv_mix * dT/dt = - sum_i u_i * mdot_i
+    # -> dT/dt = - sum(u * mdot) / (rho * cv_mix)
+    numerator = np.dot(u_species, mdot)  # J/m^3/s
+    dTdt = - numerator / (rho * cv_mix)
+
+    # species mass density time derivatives
+    dsdt = mdot.copy()
+
+    return dTdt, dsdt
+
+
+def integrate(gas,
+              T0,
+              P0,
+              composition,
+              integrator='RK4',
+              dt=1e-6,
+              t_max=0.01,
+              save_every=1):
+    """
+    Integrate the homogeneous system from t=0 to t_max.
+    Parameters:
+      - gas: cantera.Solution object (mechanism already loaded)
+      - T0: initial temperature [K]
+      - P0: pressure [Pa]
+      - composition: mole or mass composition string/dict accepted by Cantera
+      - integrator: 'RK4' or 'Euler'
+      - dt: time step [s]
+      - t_max: maximum integration time [s]
+      - save_every: store every N steps (1 => store every step)
+    Returns:
+      - times: array of saved times
+      - T_hist: array of saved temperatures
+      - Y_hist: array (n_saved x n_species) of mass fractions
+      - s_hist: array (n_saved x n_species) of species mass densities (kg/m^3)
+    """
+    # initialize gas and state
+    gas.TPX = T0, P0, composition
+    rho0 = gas.density
+    Y0 = gas.Y.copy()
+    nsp = gas.n_species
+    species_names = gas.species_names
+
+    # mass densities s_i = rho * Y_i
+    s0 = rho0 * Y0
+
+    # time marching
+    t = 0.0
+    T = float(T0)
+    s = s0.copy()
+
+    times = []
+    T_hist = []
+    Y_hist = []
+    s_hist = []
+
+    steps = int(np.ceil(t_max / dt))
+    for step in range(steps):
+        if step % save_every == 0:
+            times.append(t)
+            T_hist.append(T)
+            rho_now = s.sum()
+            Y_now = np.where(rho_now > 0, s / rho_now, np.zeros_like(s))
+            Y_hist.append(Y_now.copy())
+            s_hist.append(s.copy())
+
+        # compute derivative(s) depending on integrator
+        if integrator.upper() == 'EULER':
+            dTdt, dsdt = derivatives(gas, T, s, P0)
+            T_new = T + dt * dTdt
+            s_new = s + dt * dsdt
+        elif integrator.upper() == 'RK4':
+            # stage 1
+            k1_T, k1_s = derivatives(gas, T, s, P0)
+
+            # stage 2
+            T2 = T + 0.5 * dt * k1_T
+            s2 = s + 0.5 * dt * k1_s
+            k2_T, k2_s = derivatives(gas, T2, s2, P0)
+
+            # stage 3
+            T3 = T + 0.5 * dt * k2_T
+            s3 = s + 0.5 * dt * k2_s
+            k3_T, k3_s = derivatives(gas, T3, s3, P0)
+
+            # stage 4
+            T4 = T + dt * k3_T
+            s4 = s + dt * k3_s
+            k4_T, k4_s = derivatives(gas, T4, s4, P0)
+
+            T_new = T + (dt / 6.0) * (k1_T + 2 * k2_T + 2 * k3_T + k4_T)
+            s_new = s + (dt / 6.0) * (k1_s + 2 * k2_s + 2 * k3_s + k4_s)
+        else:
+            raise ValueError("Unknown integrator: choose 'Euler' or 'RK4'")
+
+        # enforce non-negativity for mass densities
+        s_new[s_new < 0.0] = 0.0
+
+        # update
+        T = float(T_new)
+        s = s_new
+
+        t += dt
+
+        # quick exit if temperature got extremely large or NaN
+        if not np.isfinite(T) or T > 5e4:
+            print("Integration stopped early at t = {:.3e} s (T = {})".format(t, T))
+            break
+
+    # final save if last step wasn't saved
+    if (steps % save_every) != 0:
+        times.append(t)
+        T_hist.append(T)
+        rho_now = s.sum()
+        Y_now = np.where(rho_now > 0, s / rho_now, np.zeros_like(s))
+        Y_hist.append(Y_now.copy())
+        s_hist.append(s.copy())
+
+    # convert to arrays
+    times = np.array(times)
+    T_hist = np.array(T_hist)
+    Y_hist = np.array(Y_hist)
+    s_hist = np.array(s_hist)
+
+    return times, T_hist, Y_hist, s_hist, species_names
+
+
+def compute_ignition_delays(times, T_hist, method='max-dTdt', deltaT=None):
+    """
+    Compute ignition delay(s).
+    Methods:
+      - 'max-dTdt': ignition time is time of maximum dT/dt
+      - 'dT': ignition time when T reaches T0 + deltaT (requires deltaT)
+    Returns:
+      - ignition_time (s), index
+    """
+    # numerical derivative of T
+    dt_arr = np.diff(times)
+    if np.any(dt_arr <= 0):
+        # fallback: uniform dt
+        dt = times[1] - times[0]
+    else:
+        # use central differences approx for interior points — simpler: use forward diff on whole
+        dt = np.mean(dt_arr)
+
+    dTdt = np.gradient(T_hist, dt)
+
+    if method == 'max-dTdt':
+        idx = int(np.argmax(dTdt))
+        return times[idx], idx, dTdt
+    elif method == 'dT':
+        if deltaT is None:
+            raise ValueError("deltaT must be provided for method='dT'")
+        T0 = T_hist[0]
+        target = T0 + deltaT
+        # find first index where T >= target
+        indices = np.where(T_hist >= target)[0]
+        if indices.size == 0:
+            return None, None, dTdt
+        idx = int(indices[0])
+        return times[idx], idx, dTdt
+    else:
+        raise ValueError("Unknown method: choose 'max-dTdt' or 'dT'")
+
+
+if __name__ == "__main__":
+    # -----------------------------
+    # Example: hydrogen at 1300 K, 1 atm, stoichiometric (H2-air)
+    # -----------------------------
+    mech = 'gri30.yaml'      # works well for H2 kinetics too
+    gas = make_gas(mech)
+
+    # stoichiometric hydrogen/air (mole basis)
+    # Reaction stoichiometry: 2 H2 + O2 -> 2 H2O, so for 2 H2 use 1 O2.
+    # Add N2 to represent air: O2 : N2 = 1 : 3.76 (molar)
+    composition = {'H2': 2.0, 'O2': 1.0, 'N2': 3.76}
+
+    T0 = 1300.0        # K
+    P0 = 101325.0      # Pa
+    integrator = 'RK4'
+    dt = 1e-6          # time step (s) — may need reduction for stiff chemistry
+    t_max = 0.01       # integrate up to 10 ms
+
+    print("Starting ignition simulation ({} integrator), dt={} s, t_max={} s".format(integrator, dt, t_max))
+    times, T_hist, Y_hist, s_hist, species_names = integrate(gas, T0, P0, composition,
+                                                            integrator=integrator, dt=dt, t_max=t_max, save_every=10)
+
+    # compute ignition delay as time of max dT/dt
+    t_ign, idx_ign, dTdt = compute_ignition_delays(times, T_hist, method='max-dTdt')
+    print("Ignition delay (max dT/dt) = {:.6e} s at t_index = {}".format(t_ign, idx_ign))
+    print("Temperature at ignition: {:.2f} K".format(T_hist[idx_ign]))
+
+    # optional: also compute time to +400 K rise
+    deltaT = 400.0
+    t_to_dT, idx2, _ = compute_ignition_delays(times, T_hist, method='dT', deltaT=deltaT)
+    if t_to_dT is not None:
+        print("Time to T0+{:.0f} K = {:.6e} s (T = {:.2f} K)".format(deltaT, t_to_dT, T_hist[idx2]))
+    else:
+        print("T did not reach T0+{:.0f} K during integration.".format(deltaT))
+
+    # final printout (brief)
+    print("Final time: {:.6e} s, Final T: {:.2f} K".format(times[-1], T_hist[-1]))
+12:13
+Notes & practical tips
+Why we integrate species mass densities s_i = rho * Y_i: that avoids needing to explicitly compute dρ/dt in the species ODEs. We update total density as the sum of species mass densities at each step, then form mass fractions Y = s / ρ for property calls.
+Energy equation used: closed homogeneous constant-volume internal-energy balance:
+ρcvdTdt=−∑iuim˙i \rho c_v \frac{dT}{dt} = -\sum_i u_i \dot{m}_iρcv​dtdT​=−i∑​ui​m˙i​where m˙i\dot{m}_im˙i​ is the mass production rate of species iii [kg/m³/s] and uiu_iui​ is specific internal energy [J/kg]. This is appropriate for a closed constant-volume homogeneous reactor (no piston work). If you need constant-pressure integration, a small change to the energy equation is necessary (use enthalpies and include p dV/dt terms); I can add that variant if you want.
+Stiffness warning: chemical kinetics are often stiff. Explicit Euler and RK4 may require extremely small timesteps (dt) to remain stable. For real mechanisms and realistic conditions, implicit integrators (CVODE / VODE) are preferred. But per your strict requirement, I provided explicit integrators only. For H2 at 1300 K you may be able to get reasonable results with small dt (e.g., 1e-7–1e-6 s) — watch runtime.
+Mechanism choice: I used gri30.yaml as a default because it's commonly available in Cantera installations and contains H2 chemistry. If you prefer a smaller H2-specific mechanism, replace mech with a light H2 mechanism file.
+Ignition definition: this code computes ignition delay by (a) time of maximum dT/dt and (b) optional time to reach T0 + ΔT. Those are commonly used definitions — pick what's appropriate for your use case.
+If you want, I can:
+add constant-pressure energy equation variant,
+add an adaptive explicit timestep controller (CFL or local error estimate),
+convert to mole-based state integration (integrate molar concentrations instead of mass densities),
+or produce a small script that plots T(t), dT/dt, and a few key species (requires matplotlib).
+Tell me which next and I’ll extend the code accordingly (no reactors, still only Cantera property calls).

@@ -1,0 +1,140 @@
+{
+  "version": "1.0",
+  "domain": "zero-D H2/O2 ignition",
+  "tests": [
+    {
+      "id": "state.temperature_bounds",
+      "category": "state_sanity",
+      "scope": "per_step",
+      "description": "Temperature must remain within physically admissible bounds.",
+      "condition": "T_min <= T <= T_max",
+      "params": {
+        "T_min": 250.0,
+        "T_max": 5000.0
+      },
+      "severity": "hard",
+      "failure_message": "Temperature out of admissible bounds."
+    },
+    {
+      "id": "state.temperature_finite",
+      "category": "state_sanity",
+      "scope": "per_step",
+      "description": "Temperature must be finite (no NaN or inf).",
+      "condition": "isfinite(T)",
+      "params": {},
+      "severity": "hard",
+      "failure_message": "Non-finite temperature encountered."
+    },
+    {
+      "id": "state.density_positive",
+      "category": "state_sanity",
+      "scope": "per_step",
+      "description": "Density must be positive and finite.",
+      "condition": "rho > 0 and isfinite(rho)",
+      "params": {},
+      "severity": "hard",
+      "failure_message": "Density is non-positive or non-finite."
+    },
+    {
+      "id": "state.mass_fractions_nonnegative",
+      "category": "state_sanity",
+      "scope": "per_step",
+      "description": "All species mass fractions must be non-negative.",
+      "condition": "Y_k >= 0 for all k",
+      "params": {},
+      "severity": "hard",
+      "failure_message": "Negative mass fraction detected."
+    },
+    {
+      "id": "state.mass_fractions_normalized",
+      "category": "state_sanity",
+      "scope": "per_step",
+      "description": "Species mass fractions must sum to unity within tolerance.",
+      "condition": "abs(sum_k Y_k - 1.0) <= tol_mass",
+      "params": {
+        "tol_mass": 1e-8
+      },
+      "severity": "hard",
+      "failure_message": "Mass fractions do not sum to one within tolerance."
+    },
+    {
+      "id": "state.composition_finite",
+      "category": "state_sanity",
+      "scope": "per_step",
+      "description": "All species mass fractions must be finite.",
+      "condition": "isfinite(Y_k) for all k",
+      "params": {},
+      "severity": "hard",
+      "failure_message": "Non-finite mass fraction detected."
+    },
+
+    {
+      "id": "conservation.elemental_conservation",
+      "category": "conservation",
+      "scope": "per_step",
+      "description": "Elemental moles (H, O, etc.) are conserved in a closed, adiabatic, constant-volume system.",
+      "condition": "max_e |n_elements_current[e] - n_elements_initial[e]| <= tol_elem",
+      "params": {
+        "tol_elem": 1e-8
+      },
+      "severity": "hard",
+      "failure_message": "Elemental conservation violated."
+    },
+    {
+      "id": "conservation.total_mass_conservation",
+      "category": "conservation",
+      "scope": "per_step",
+      "description": "Total mass in the reactor is conserved.",
+      "condition": "abs(m_total_current - m_total_initial) <= tol_mass_total",
+      "params": {
+        "tol_mass_total": 1e-8
+      },
+      "severity": "hard",
+      "failure_message": "Total mass conservation violated."
+    },
+    {
+      "id": "numerics.time_step_minimum",
+      "category": "numerics",
+      "scope": "per_run",
+      "description": "Time step must not be driven below a minimum threshold by repeated sanitation failures.",
+      "condition": "dt_min_observed >= dt_min_allowed",
+      "params": {
+        "dt_min_allowed": 1e-12
+      },
+      "severity": "hard",
+      "failure_message": "Time step fell below configured minimum; integration may be unstable."
+    },
+    {
+      "id": "mechanism.required_species_present",
+      "category": "mechanism_config",
+      "scope": "per_run",
+      "description": "Mechanism must contain required species for H2/O2 ignition.",
+      "condition": "required_species in species_names",
+      "params": {
+        "required_species": ["H2", "O2", "H2O", "OH", "O", "H"]
+      },
+      "severity": "hard",
+      "failure_message": "Mechanism missing one or more required H2/O2 species."
+    },
+    {
+      "id": "diagnostics.integration_completed",
+      "category": "diagnostics",
+      "scope": "per_run",
+      "description": "Integration finishes without sanitation failure or unhandled exceptions.",
+      "condition": "status == 'success'",
+      "params": {},
+      "severity": "hard",
+      "failure_message": "Integration did not complete successfully."
+    },
+    {
+      "id": "diagnostics.state_finite_history",
+      "category": "diagnostics",
+      "scope": "per_run",
+      "description": "All stored states over the trajectory are finite.",
+      "condition": "isfinite(T_series[t]) and isfinite(Y_series[t,k]) for all t,k",
+      "params": {},
+      "severity": "hard",
+      "failure_message": "Non-finite values encountered in stored trajectory."
+    }
+  ]
+}
